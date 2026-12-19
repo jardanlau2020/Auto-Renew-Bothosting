@@ -3,7 +3,7 @@
 
 import os, re, sys, time, json, requests, subprocess
 import urllib.request, urllib.parse, urllib.error
-from datetime import datetime
+from datetime import datetime, timezone
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
@@ -168,6 +168,115 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
         l2 = "ℹ️ " + " · ".join(info_parts)
         return f"{l1}\n{l2}"
 
+# ══ W165 · 告警判據（兩台同款）══════════════════════════════════════════════
+# 規則：同一台連續 2 輪 failed 才 TG 升級為「需人工處理」，首敗只記台賬（log +
+# Actions job summary）；但剩餘 <36 小時（或到期日未知）時首敗即升級。
+# 「上一輪係唔係 failed」= 查 GitHub API 同 workflow 之前一個 completed run 嘅 conclusion；
+# 唔使新 secret（腳本本身已有 GH_TOKEN），唔使改 workflow。
+_ALERT_ESCALATE_HOURS = 36
+
+
+def _hours_left(expiry_date):
+    """到期日（YYYY-MM-DD / YYYY/MM/DD）→ 大約剩餘小時數；認唔到返 None。
+    保守下界：當到期日 00:00 UTC 計（真實到期 ≈ 續期時刻 07:5xZ，會低估 ~8h
+    → 只會早升級、唔會遲）。"""
+    s = str(expiry_date or "").strip().replace("/", "-")
+    m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if not m:
+        return None
+    try:
+        exp = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                       tzinfo=timezone.utc)
+    except Exception:
+        return None
+    return (exp - datetime.now(timezone.utc)).total_seconds() / 3600.0
+
+
+def _prev_consecutive_failures():
+    """同 workflow、早過本次嘅 completed run 入面，由新到舊數連續 failure 幾多個。
+    返 (count, known)；known=False = 查唔到（冇 env、冇 token、API 非 200、例外）。"""
+    repo = os.environ.get("GITHUB_REPOSITORY") or ""
+    run_id = os.environ.get("GITHUB_RUN_ID") or ""
+    tok = os.environ.get("GH_TOKEN") or ""
+    if not repo or not run_id or not tok:
+        return 0, False
+    try:
+        r = requests.get(
+            f"https://api.github.com/repos/{repo}/actions/runs",
+            params={"per_page": 30},
+            headers={"Authorization": f"Bearer {tok}",
+                     "Accept": "application/vnd.github+json",
+                     "X-GitHub-Api-Version": "2022-11-28"},
+            timeout=15)
+        if r.status_code != 200:
+            print(f"⚠️ 查上一輪 run 失敗: HTTP {r.status_code}")
+            return 0, False
+        runs = r.json().get("workflow_runs", []) or []
+        mine = next((x for x in runs if str(x.get("id")) == str(run_id)), None)
+        path = (mine or {}).get("path") or ""
+        created = (mine or {}).get("created_at") or ""
+        prev = [x for x in runs
+                if str(x.get("id")) != str(run_id)
+                and x.get("status") == "completed"
+                and (not path or x.get("path") == path)
+                and (not created or (x.get("created_at") or "") < created)]
+        cnt = 0
+        for x in prev:          # API 由新到舊排
+            if x.get("conclusion") == "failure":
+                cnt += 1
+            else:
+                break
+        return cnt, True
+    except Exception as e:
+        print(f"⚠️ 查上一輪 run 異常: {type(e).__name__}: {str(e)[:120]}")
+        return 0, False
+
+
+def _should_escalate_failure(expiry_date):
+    """返 (escalate, why)。"""
+    hrs = _hours_left(expiry_date)
+    if hrs is None:
+        return True, "到期日未知（確認唔到剩餘 ≥36h）→ 保守升級"
+    if hrs < _ALERT_ESCALATE_HOURS:
+        return True, f"剩餘約 {max(hrs, 0.0):.1f}h < {_ALERT_ESCALATE_HOURS}h → 首敗即升級"
+    cnt, known = _prev_consecutive_failures()
+    if not known:
+        return True, "查唔到上一輪 run 狀態 → 保守升級"
+    if cnt >= 1:
+        return True, f"上一輪都係 failed（連續第 {cnt + 1} 輪）→ 升級"
+    return False, "本輪首敗（上一輪非 failed）→ 只記台賬，唔發 TG"
+
+
+def _ledger(line):
+    """台賬一行：print + 寫入 GitHub Actions job summary（如有）。"""
+    print(f"📒 台賬: {line}")
+    p = os.environ.get("GITHUB_STEP_SUMMARY")
+    if p:
+        try:
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(f"- {line}\n")
+        except Exception as e:
+            print(f"⚠️ 寫 job summary 失敗: {type(e).__name__}: {str(e)[:100]}")
+
+
+def _send_failure_alert(status, *, error="", extra="", expiry=""):
+    """W165 告警判據出口：升級 → 發 TG（附剩餘小時）；首敗 → 只記台賬。"""
+    exp = str(expiry or "")
+    hrs = _hours_left(exp)
+    hrs_txt = (f"剩餘約 {max(hrs, 0.0):.1f} 小時（到期 {exp}）" if hrs is not None
+               else "剩餘時間未知（到期日未取到）")
+    escalate, why = _should_escalate_failure(exp)
+    if escalate:
+        print(f"🔔 告警判據: 升級發 TG · {why} · {hrs_txt}")
+        msg = format_notification(status, extra=extra, error=error, expiry_date=exp)
+        send_telegram_message(f"{msg}\n⏱️ {hrs_txt}")
+    else:
+        print(f"🔕 告警判據: 首敗靜默（只記台賬，唔發 TG）· {why} · {hrs_txt}")
+        _ledger(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} · "
+                f"{account_label()} · {status} · {error or extra or ''} · {why} · {hrs_txt}")
+    return escalate
+
+
 # 检查页面是否存在 Turnstile iframe（无隐式等待）
 def _turnstile_iframe_present(sb) -> bool:
     # 五合一偵測（run#22/23 實證：02 帳號個 turnstile iframe src 冇明顯
@@ -327,17 +436,146 @@ def _turnstile_widget_present(sb) -> bool:
         return False
 
 
+# ── W165 · Turnstile clicker（shadow DOM 座標 → pyautogui 真鼠標，CDP 兜底）──────
+# 背景（W163 診斷 2026-12-19）：本站 Turnstile widget 喺 shadow DOM 入面，SB 4.60.4
+# 嘅 sb.uc_gui_click_captcha() 只查 light DOM → 恆 return False；包裝函數又冇 return
+# → app 照印「已撳出」其實一次都冇撳過（12-18 能過只係 auto-pass）。
+# 改為自己遞迴 shadowRoot 搵 iframe[src*=challenges.cloudflare.com]，計屏幕座標用
+# XTEST 真鼠標撳；pyautogui 唔得（冇 DISPLAY／例外）→ CDP Input.dispatchMouseEvent 兜底。
+_FIND_TURNSTILE_JS = (
+    "return (() => {"
+    "const out = []; const seen = [];"
+    "const walk = (root) => {"
+    "  if (!root || !root.querySelectorAll) return;"
+    "  for (const f of root.querySelectorAll('iframe')) {"
+    "    const src = f.src || '';"
+    "    if (src.indexOf('challenges.cloudflare.com') >= 0 && seen.indexOf(f) < 0) {"
+    "      seen.push(f);"
+    "      const r = f.getBoundingClientRect();"
+    "      const px = r.x + 30, py = r.y + r.height / 2;"
+    "      let hit = null, hitDesc = '', clear = false;"
+    "      try {"
+    "        hit = document.elementFromPoint(px, py);"
+    "        if (hit) {"
+    "          hitDesc = hit.tagName + '#' + (hit.id || '-') + '.' + String(hit.className || '').slice(0, 40);"
+    "          const stack = [hit]; let guard = 0;"
+    "          while (stack.length && guard++ < 800) {"
+    "            const n = stack.pop();"
+    "            if (n === f) { clear = true; break; }"
+    "            if (n.shadowRoot) stack.push(n.shadowRoot);"
+    "            if (n.children) for (const c of n.children) stack.push(c);"
+    "          }"
+    "        }"
+    "      } catch (e) { hitDesc = 'err:' + e; }"
+    "      out.push({src: src.slice(0, 140), x: r.x, y: r.y, w: r.width, h: r.height,"
+    "                hit: hitDesc, clear: clear});"
+    "    }"
+    "  }"
+    "  for (const el of root.querySelectorAll('*')) {"
+    "    if (el.shadowRoot) walk(el.shadowRoot);"
+    "  }"
+    "};"
+    "walk(document);"
+    "return JSON.stringify({cands: out, screenX: window.screenX, screenY: window.screenY,"
+    "  outerW: window.outerWidth, outerH: window.outerHeight,"
+    "  innerW: window.innerWidth, innerH: window.innerHeight,"
+    "  dpr: window.devicePixelRatio || 1});"
+    "})();"
+)
+
+
+def _find_turnstile_iframe(sb):
+    """遞迴 shadowRoot 搵 challenges.cloudflare.com iframe；返 dict（候選 + 視窗幾何）
+    或 None。候選按面積大→細排（可見嗰個通常最大）。"""
+    try:
+        sb.switch_to_default_content()
+    except Exception:
+        pass
+    try:
+        raw = sb.execute_script(_FIND_TURNSTILE_JS)
+        data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception as e:
+        print(f"⚠️ 搵 turnstile iframe 出錯: {type(e).__name__}: {str(e)[:120]}")
+        return None
+    cands = [c for c in (data.get("cands") or [])
+             if float(c.get("w") or 0) > 4 and float(c.get("h") or 0) > 4]
+    if not cands:
+        return None
+    cands.sort(key=lambda c: float(c["w"]) * float(c["h"]), reverse=True)
+    data["cands"] = cands
+    return data
+
+
+def _click_turnstile_widget(sb, n=0):
+    """W165 主改：撳一次 turnstile widget。返命中描述（"pyautogui(sx,sy)" / "cdp(vx,vy)"），
+    搵唔到／被遮擋／兩種都失敗 → ""。每輪只撳一次。"""
+    tag = f"第 {n} 次" if n else ""
+    geo = _find_turnstile_iframe(sb)
+    if not geo:
+        print(f"⚠️ 未找到 turnstile iframe（shadow DOM）{(' · ' + tag) if tag else ''}")
+        return ""
+    c = geo["cands"][0]
+    src = c.get("src", "")
+    x, y, w, h = float(c["x"]), float(c["y"]), float(c["w"]), float(c["h"])
+    vx, vy = x + 30.0, y + h / 2.0
+    # 屏幕座標（同 SeleniumBase UC 同一條公式）：視窗原點 + 左邊框 + 頂部 chrome + viewport 座標
+    sx = float(geo.get("screenX") or 0) + (float(geo.get("outerW") or 0) - float(geo.get("innerW") or 0)) / 2.0 + vx
+    sy = float(geo.get("screenY") or 0) + (float(geo.get("outerH") or 0) - float(geo.get("innerH") or 0)) + vy
+    geo_txt = (f"iframe rect=({x:.0f},{y:.0f},{w:.0f}x{h:.0f}) vp=({vx:.0f},{vy:.0f})"
+               f" screen=({geo.get('screenX')},{geo.get('screenY')})"
+               f" outer={geo.get('outerW')}x{geo.get('outerH')} inner={geo.get('innerW')}x{geo.get('innerH')}"
+               f" dpr={geo.get('dpr')} · src={src}")
+    if not c.get("clear"):
+        # 點擊點被其他元素（例如未剷走嘅 CMP 面板）蓋住 —— 撳落去只會打中遮擋物，唔撳
+        print(f"⚠️ turnstile iframe 被遮擋（點擊點命中 {c.get('hit') or '?'}）→ 本輪唔撳 · {tag} · {geo_txt}")
+        return ""
+    # ① 真鼠標（XTEST）—— 同真人撳無異，Turnstile 最認
+    if IS_X11:
+        try:
+            import pyautogui
+            pyautogui.FAILSAFE = False   # Xvfb 指針初始可能喺 (0,0)，唔好俾 failsafe 攔住
+            pyautogui.PAUSE = 0.05
+            pyautogui.click(int(round(sx)), int(round(sy)))
+            print(f"🖱️ turnstile clicker {tag}：pyautogui 撳屏幕座標 ({sx:.0f}, {sy:.0f}) · {geo_txt}")
+            return f"pyautogui({sx:.0f},{sy:.0f})"
+        except Exception as e:
+            print(f"⚠️ pyautogui 點擊失敗: {type(e).__name__}: {str(e)[:120]} → 轉 CDP 兜底")
+    # ② 兜底：CDP Input.dispatchMouseEvent（viewport 座標）
+    try:
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": vx, "y": vy})
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": vx, "y": vy, "button": "left", "buttons": 1, "clickCount": 1})
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": vx, "y": vy, "button": "left", "buttons": 0, "clickCount": 1})
+        print(f"🖱️ turnstile clicker {tag}：CDP Input.dispatchMouseEvent 撳 viewport ({vx:.0f}, {vy:.0f}) · {geo_txt}")
+        return f"cdp({vx:.0f},{vy:.0f})"
+    except Exception as e:
+        print(f"⚠️ CDP 點擊也失敗: {type(e).__name__}: {str(e)[:120]}")
+    return ""
+
+
 # 診斷 dump：彈窗內 Turnstile 相關 DOM 節點清單（唔掂嗰陣起碼知頁面生咩）
+# W165：① IIFE 包住（頂層 return 喺非 wrap 模式會 SyntaxError: Illegal return statement）；
+#       ② 遞迴行埋 shadowRoot —— 真 widget iframe 就喺 shadow DOM 入面，淨查 light DOM
+#          只會見到 Google 廣告 iframe（W163 實證）。
 def _dump_turnstile_dom(sb) -> None:
     try:
         nodes = sb.execute_script(
+            "return (() => {"
             "const out = [];"
-            "for (const el of document.querySelectorAll('iframe,[class*=\"turnstile\"],[class*=\"cf\"],[data-sitekey],#onetrust-consent-sdk')) {"
-            "  const vis = el.getClientRects().length > 0;"
-            "  const src = el.src ? ' src=' + el.src.slice(0,80) : '';"
-            "  out.push(el.tagName + '#' + (el.id || '-') + '.' + String(el.className).slice(0,60) + ' vis=' + vis + src);"
-            "}"
-            "return out.slice(0, 20).join('\\n');"
+            "const walk = (root, depth) => {"
+            "  if (!root || !root.querySelectorAll || out.length >= 24) return;"
+            "  for (const el of root.querySelectorAll('iframe,[class*=\"turnstile\"],[class*=\"cf\"],[data-sitekey],#onetrust-consent-sdk')) {"
+            "    const vis = el.getClientRects().length > 0;"
+            "    const src = el.src ? ' src=' + el.src.slice(0, 80) : '';"
+            "    out.push((depth ? '[shadow] ' : '') + el.tagName + '#' + (el.id || '-') + '.' + String(el.className).slice(0, 60) + ' vis=' + vis + src);"
+            "  }"
+            "  if (depth >= 4) return;"
+            "  for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) walk(el.shadowRoot, depth + 1); }"
+            "};"
+            "walk(document, 0);"
+            "return out.slice(0, 24).join('\\n');"
+            "})();"
         )
         print(f"🧬 Turnstile DOM 快照:\n{nodes or '(無相關節點)'}")
     except Exception as e:
@@ -382,7 +620,12 @@ def _dump_popup_dom(sb) -> None:
             "    + (el.shadowRoot ? '+shadow' : ''));"
             "}"
             "document.querySelectorAll('*').forEach(el => {"
-            "  if (el.shadowRoot) out.shadowHosts.push((el.id || el.className || el.tagName).toString().slice(0, 30));"
+            "  if (!el.shadowRoot) return;"
+            "  const sr = el.shadowRoot;"
+            "  const nif = sr.querySelectorAll('iframe').length;"
+            "  sr.querySelectorAll('iframe').forEach(f => out.iframes.push('[shadow] ' + (f.src || '').slice(0, 80)));"
+            "  const tx = ((sr.textContent || '').replace(/\\s+/g, ' ')).trim().slice(0, 60);"
+            "  out.shadowHosts.push((el.id || el.className || el.tagName).toString().slice(0, 30) + ':ifr=' + nif + ':txt=' + tx);"
             "});"
             "return JSON.stringify(out);"
             "})();"
@@ -429,26 +672,30 @@ def dismiss_consent_popup(sb) -> bool:
             "  walk(root);"
             "  return out;"
             "};"
-            "const btns = deepAll(document, 'button, [role=button]');"
-            "const prefs = [/do not consent/i, /reject all/i, /reject/i, /accept all/i, /accept/i];"
+            "const btns = deepAll(document, 'button, [role=button], input[type=submit]');"
+            "const vis = btns.filter(b => b.getClientRects().length > 0);"
+            "const txt = (b) => ((b.textContent || '') + ' ' + ((b.getAttribute && (b.getAttribute('aria-label') || b.getAttribute('title') || b.getAttribute('value') || '')) || '') + ' ' + (b.className || '')).replace(/\\s+/g, ' ').trim();"
+            "const prefs = [/do not consent/i, /reject all/i, /reject/i, /decline/i, /disagree/i, /不同意/i, /拒絕/i, /拒绝/i, /accept all/i, /accept/i, /consent/i, /agree/i, /同意/i];"
             "for (const re of prefs) {"
-            "  for (const b of btns) {"
-            "    const t = ((b.textContent || '') + ' ' + (b.className || '')).trim();"
-            "    if (re.test(t) && b.getClientRects().length > 0) {"
-            "      b.click();"
-            "      return t.slice(0, 40);"
-            "    }"
+            "  for (const b of vis) {"
+            "    const t = txt(b);"
+            "    if (re.test(t)) { b.click(); return 'OK:' + t.slice(0, 60); }"
             "  }"
             "}"
-            "return null;"
+            "return 'NONE:' + vis.slice(0, 12).map(b => b.tagName + ':' + txt(b).slice(0, 50)).join(' || ');"
             "})();"
         )
-        if clicked:
+        clicked = str(clicked or "")
+        if clicked.startswith("OK:"):
             sb.sleep(1)
-            print(f"🍪 已關閉 Google CMP 私隱彈窗（撳咗「{clicked}」）")
+            print(f"🍪 已關閉 Google CMP 私隱彈窗（撳咗「{clicked[3:]}」）")
             return True
+        if clicked.startswith("NONE:"):
+            # W165：深搜冇命中 → 把見到嘅掣原文寫入 log，下次先知真實容器／文案係咩
+            print(f"🍪 CMP shadow-DOM 深搜冇命中掣；可見掣: {clicked[5:][:500] or '(無)'}")
     except Exception as e:
         print(f"⚠️ Google CMP shadow-DOM 撳掣失敗: {e}")
+
     # 兜底：彈窗還在就移走遮擋（只動 CMP 容器，不碰 Turnstile 本身）
     try:
         removed = sb.execute_script(
@@ -542,9 +789,8 @@ def wait_for_turnstile_pass(sb, timeout=60):
             iframe_seen = True
 
     # Step 2: 見到挑戰 → 撳 captcha，等 token / 掣解鎖（唔超時就重試撳）
-    # clicker 用 SB 內建 sb.uc_gui_click_captcha()（自己搵 debugger port + widget
-    # 座標）—— v4 run#18 實證 `python -m uc_gui_click_captcha` module 根本唔存在，
-    # capture_output 吞晒錯誤靜默失敗；01 倉 subprocess 寫法同理從未真正撳過。
+    # W165：clicker 改為 _click_turnstile_widget()（見上）—— SB 內建
+    # sb.uc_gui_click_captcha() 只查 light DOM，本站 widget 喺 shadow DOM → 恆空轉。
     captcha_i = 0
     while time.time() - start < timeout:
         dismiss_consent_popup(sb)
@@ -564,16 +810,24 @@ def wait_for_turnstile_pass(sb, timeout=60):
             print("🔓 Renew 按鈕已解鎖（bot check 已通過）")
             return True
         captcha_i += 1
-        if IS_X11:
+        # W165：自己搵 shadow DOM iframe → pyautogui 真撳（CDP 兜底）。
+        # 舊 sb.uc_gui_click_captcha() 本站恆空轉（只查 light DOM），已移除。
+        hit = _click_turnstile_widget(sb, captcha_i)
+        if hit:
+            sb.sleep(3.5)          # 等 widget 反應（spinner → token）
             try:
-                sb.uc_gui_click_captcha()
-                print(f"🖱️ captcha clicker 第 {captcha_i} 次：已撳出")
-            except Exception as e:
-                print(f"⚠️ uc_gui_click_captcha 失败: {str(e)[:150]}")
-                if captcha_i % 3 == 0:
-                    sb.save_screenshot(f"diag_captcha_fail_{captcha_i}.png")
-                    _dump_turnstile_dom(sb)
-        sb.sleep(5)
+                sb.switch_to_default_content()
+            except Exception:
+                pass
+            if _turnstile_solved(sb):
+                print(f"✅ Turnstile 驗證已通過（撳完 {hit} 等 3.5s 見 token，耗時 {time.time() - start:.0f}s）")
+                sb.save_screenshot("turnstile_passed.png")
+                return True
+            if _renew_button_unlocked(sb):
+                print(f"🔓 Renew 按鈕已解鎖（撳完 {hit} 等 3.5s，耗時 {time.time() - start:.0f}s）")
+                return True
+        # 節奏不變：每輪 1 次，間隔 5–8 s（撳咗：3.5 + 4 ≈ 7.5s；冇撳：5s），總 timeout 240s 不變
+        sb.sleep(4 if hit else 5)
 
     # 最後機會輪詢：run#19 實證——clicker 撳中咗 captcha（截圖 Success!），
     # 但 token／掣解鎖喺超時後幾秒先反映到 DOM，超時即跳太早。多等 15s 補救。
@@ -927,7 +1181,7 @@ def main():
                 elif SESSION_TOKEN and DC_TOKEN:
                     error_msg = "SESSION_TOKEN 和 Discord OAuth 均失败"
                 sb.save_screenshot("login_failed.png")
-                send_telegram_message(format_notification("❌ 登录失败", error=error_msg))
+                _send_failure_alert("❌ 登录失败", error=error_msg)
                 sys.exit(2)
 
             if _LOGIN_METHOD == "Discord Token":
@@ -1061,7 +1315,7 @@ def main():
                 except Exception as e:
                     print(f"❌ 点击外部按钮失败: {e}")
                     sb.save_screenshot("click_outer_failed.png")
-                    send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
+                    _send_failure_alert("❌ 续期失败", error="点击外部续期按钮出错", expiry=current_expiry or "")
                     sys.exit(5)
 
                 # 处理弹窗中的 Turnstile
@@ -1097,7 +1351,7 @@ def main():
                         sys.exit(0)
                     print("❌ Turnstile 验证最终未通过，脚本退出")
                     sb.save_screenshot("turnstile_final_fail.png")
-                    send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
+                    _send_failure_alert("❌ 续期失败", error="Turnstile 验证未通过", expiry=current_expiry or "")
                     sys.exit(4)
 
                 # 点击续期按钮
@@ -1107,25 +1361,21 @@ def main():
                 unlock_wait = 0
                 while not _renew_button_unlocked(sb) and unlock_wait < 30:
                     dismiss_consent_popup(sb)
-                    # v4/v6 實證：subprocess `python -m uc_gui_click_captcha` module
-                    # 唔存在（run#18 No module named）—— SB 內建 method 先啱。
                     try:
                         sb.switch_to_default_content()
                     except Exception:
                         pass
-                    if IS_X11:
-                        try:
-                            sb.uc_gui_click_captcha()
-                        except Exception:
-                            pass
+                    # W165：同 wait_for_turnstile_pass 用同一支 clicker（uc_gui_click_captcha 本站空轉）
+                    _click_turnstile_widget(sb)
                     sb.sleep(4)
                     unlock_wait += 4
                 if not _renew_button_unlocked(sb):
                     print("❌ 续期按钮仍处于锁定状态（bot check 未通过），放弃点击")
                     _dump_popup_dom(sb)
                     sb.save_screenshot("button_still_locked.png")
-                    send_telegram_message(format_notification(
-                        "❌ 续期失败", error="Bot check 未通过，按钮仍锁定"))
+                    _send_failure_alert(
+                        "❌ 续期失败", error="Bot check 未通过，按钮仍锁定",
+                        expiry=current_expiry or "")
                     sys.exit(4)
                 print("✅ 撳掣前確認：按鈕已解鎖（bot check 已通過）")
                 try:
@@ -1258,12 +1508,10 @@ def main():
                         extra += f"；页面提示: {toast_hint}"
                     if new_countdown:
                         extra += f"；按钮已转入倒计时 {new_countdown}"
-                    send_telegram_message(
-                        format_notification(
-                            "❌ 续期失败",
-                            extra=extra,
-                            expiry_date=new_expiry or current_expiry or "（未获取到）"
-                        )
+                    _send_failure_alert(
+                        "❌ 续期失败",
+                        extra=extra,
+                        expiry=new_expiry or current_expiry or "",
                     )
                     # sys.exit 抛 SystemExit（不是 Exception），不会被外层 try/except 吞掉，
                     # 退出码让 Actions 直接标红，不再假报 success。
@@ -1319,9 +1567,7 @@ def main():
             sb.save_screenshot("fatal_error.png")
         except Exception:
             pass
-        send_telegram_message(
-            format_notification("❌ 脚本异常中断", error=str(e)[:300])
-        )
+        _send_failure_alert("❌ 脚本异常中断", error=str(e)[:300])
         sys.exit(1)
 
 if __name__ == "__main__":
