@@ -281,13 +281,19 @@ def _send_failure_alert(status, *, error="", extra="", expiry=""):
 def _turnstile_iframe_present(sb) -> bool:
     # 五合一偵測（run#22/23 實證：02 帳號個 turnstile iframe src 冇明顯
     # turnstile 字樣，淨係 iframe[src*=turnstile] 匹配唔到 → 誤判無挑戰）
+    # W165b：CF api.js 將 iframe 掛喺 wrapper div 嘅 closed shadow root（attachShadow({mode:"closed"})）
+    # → document.querySelectorAll('iframe') 永遠見唔到；wrapper 同 hidden input
+    # （input[name="cf-turnstile-response"]）仲喺 light DOM，.rf-check 係站方容器 →
+    # 兩個都當「widget 已出現」嘅信號。
     try:
         return bool(sb.execute_script(
             "const sels = ['iframe[src*=\"turnstile\"]',"
             " 'iframe[src*=\"challenges.cloudflare.com\"]',"
             " '.cf-turnstile-wrapper',"
+            " '.rf-check',"
             " '[data-sitekey]',"
             " '[data-callback=\"onCaptchaSuccess\"]'];"
+            "if (document.querySelector('input[name=\"cf-turnstile-response\"]')) return true;"
             "for (const s of sels) {"
             "  for (const el of document.querySelectorAll(s)) {"
             "    if (el.getClientRects().length > 0) return true;"
@@ -420,10 +426,14 @@ def _renew_button_state(sb) -> str:
 # Turnstile widget 容器（iframe 未開時嘅宿主 div）—— iframe 遲 render 場景嘅
 # 第二信號源（run#17 實證 iframe 可以遲過 27s 先出現）。
 def _turnstile_widget_present(sb) -> bool:
+    # Turnstile widget 容器（iframe 未開時嘅宿主 div）—— iframe 遲 render 場景嘅
+    # 第二信號源（run#17 實證 iframe 可以遲過 27s 先出現）。
+    # W165b：hidden input 冇 client rect → 唔可以用 getClientRects 判；存在即算 widget 在。
     try:
         return bool(sb.execute_script(
+            "if (document.querySelector('input[name=\"cf-turnstile-response\"]')) return true;"
             "for (const el of document.querySelectorAll("
-            "  '[name=\"cf-turnstile-response\"]',"
+            "  '.rf-check',"
             "  '.cf-turnstile-wrapper',"
             "  '[data-callback=\"onCaptchaSuccess\"]',"
             "  'iframe[src*=\"challenges.cloudflare.com\"]',"
@@ -445,37 +455,51 @@ def _turnstile_widget_present(sb) -> bool:
 _FIND_TURNSTILE_JS = (
     "return (() => {"
     "const out = []; const seen = [];"
+    "const desc = (el) => el ? (el.tagName + '#' + (el.id || '-') + '.' + String(el.className || '').slice(0, 40)) : '';"
+    "const probe = (el, kind, src) => {"
+    "  const r = el.getBoundingClientRect();"
+    "  const px = r.x + 30, py = r.y + r.height / 2;"
+    "  let hit = null, hitDesc = '', clear = false;"
+    "  try {"
+    "    hit = document.elementFromPoint(px, py);"
+    "    if (hit) {"
+    "      hitDesc = desc(hit);"
+    "      clear = (hit === el) || !!(el.contains && el.contains(hit));"
+    "    }"
+    "  } catch (e) { hitDesc = 'err:' + e; }"
+    "  out.push({kind: kind, src: src, x: r.x, y: r.y, w: r.width, h: r.height, hit: hitDesc, clear: clear});"
+    "};"
     "const walk = (root) => {"
     "  if (!root || !root.querySelectorAll) return;"
     "  for (const f of root.querySelectorAll('iframe')) {"
     "    const src = f.src || '';"
     "    if (src.indexOf('challenges.cloudflare.com') >= 0 && seen.indexOf(f) < 0) {"
     "      seen.push(f);"
-    "      const r = f.getBoundingClientRect();"
-    "      const px = r.x + 30, py = r.y + r.height / 2;"
-    "      let hit = null, hitDesc = '', clear = false;"
-    "      try {"
-    "        hit = document.elementFromPoint(px, py);"
-    "        if (hit) {"
-    "          hitDesc = hit.tagName + '#' + (hit.id || '-') + '.' + String(hit.className || '').slice(0, 40);"
-    "          const stack = [hit]; let guard = 0;"
-    "          while (stack.length && guard++ < 800) {"
-    "            const n = stack.pop();"
-    "            if (n === f) { clear = true; break; }"
-    "            if (n.shadowRoot) stack.push(n.shadowRoot);"
-    "            if (n.children) for (const c of n.children) stack.push(c);"
-    "          }"
-    "        }"
-    "      } catch (e) { hitDesc = 'err:' + e; }"
-    "      out.push({src: src.slice(0, 140), x: r.x, y: r.y, w: r.width, h: r.height,"
-    "                hit: hitDesc, clear: clear});"
+    "      probe(f, 'iframe', src.slice(0, 140));"
     "    }"
     "  }"
-    "  for (const el of root.querySelectorAll('*')) {"
-    "    if (el.shadowRoot) walk(el.shadowRoot);"
-    "  }"
+    "  for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) walk(el.shadowRoot); }"
     "};"
     "walk(document);"
+    "let inp = null;"
+    "try { inp = document.querySelector('input[name=\"cf-turnstile-response\"]'); } catch (e) {}"
+    "if (inp && inp.parentElement) {"
+    "  let cur = inp.parentElement;"
+    "  for (let k = 0; k < 6 && cur; k++) {"
+    "    const r = cur.getBoundingClientRect();"
+    "    if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) {"
+    "      if (seen.indexOf(cur) < 0) { seen.push(cur); probe(cur, 'wrapper', 'cf-turnstile wrapper (closed shadow root)'); }"
+    "      break;"
+    "    }"
+    "    cur = cur.parentElement;"
+    "  }"
+    "}"
+    "for (const rc of document.querySelectorAll('.rf-check, [class*=\"rf-check\"]')) {"
+    "  const cont = rc.querySelector(':scope > div') || rc;"
+    "  if (seen.indexOf(cont) >= 0) continue;"
+    "  const r = cont.getBoundingClientRect();"
+    "  if (r.width > 4 && r.height > 4) { seen.push(cont); probe(cont, 'rf-check', '.rf-check container'); }"
+    "}"
     "return JSON.stringify({cands: out, screenX: window.screenX, screenY: window.screenY,"
     "  outerW: window.outerWidth, outerH: window.outerHeight,"
     "  innerW: window.innerWidth, innerH: window.innerHeight,"
@@ -521,7 +545,7 @@ def _click_turnstile_widget(sb, n=0):
     # 屏幕座標（同 SeleniumBase UC 同一條公式）：視窗原點 + 左邊框 + 頂部 chrome + viewport 座標
     sx = float(geo.get("screenX") or 0) + (float(geo.get("outerW") or 0) - float(geo.get("innerW") or 0)) / 2.0 + vx
     sy = float(geo.get("screenY") or 0) + (float(geo.get("outerH") or 0) - float(geo.get("innerH") or 0)) + vy
-    geo_txt = (f"iframe rect=({x:.0f},{y:.0f},{w:.0f}x{h:.0f}) vp=({vx:.0f},{vy:.0f})"
+    geo_txt = (f"{c.get('kind', 'iframe')} rect=({x:.0f},{y:.0f},{w:.0f}x{h:.0f}) vp=({vx:.0f},{vy:.0f})"
                f" screen=({geo.get('screenX')},{geo.get('screenY')})"
                f" outer={geo.get('outerW')}x{geo.get('outerH')} inner={geo.get('innerW')}x{geo.get('innerH')}"
                f" dpr={geo.get('dpr')} · src={src}")
@@ -580,6 +604,25 @@ def _dump_turnstile_dom(sb) -> None:
         print(f"🧬 Turnstile DOM 快照:\n{nodes or '(無相關節點)'}")
     except Exception as e:
         print(f"🧬 DOM dump 失败: {e}")
+    # W165b：closed shadow root 診斷 —— CF api.js 對 iframeHost 用 attachShadow({mode:"closed"})，
+    # 上面個 walk（el.shadowRoot）永遠見唔到；改為報 wrapper 鏈 rect、hidden input、.rf-check、CF 資源請求。
+    try:
+        diag = sb.execute_script(
+            "return (() => {"
+            "const out = [];"
+            "const rct = (el) => { if (!el) return 'null'; const r = el.getBoundingClientRect(); return '(' + Math.round(r.x) + ',' + Math.round(r.y) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) + ')'; };"
+            "out.push('window.turnstile=' + (typeof window.turnstile) + ' iframes=' + document.querySelectorAll('iframe').length);"
+            "const inp = document.querySelector('input[name=\"cf-turnstile-response\"]');"
+            "out.push('respInput=' + (inp ? 'yes valueLen=' + (inp.value || '').length : 'no'));"
+            "if (inp) { let cur = inp.parentElement; for (let k = 0; k < 6 && cur; k++) { out.push('  anc' + k + ' ' + cur.tagName + '.' + String(cur.className || '').slice(0, 30) + ' ' + rct(cur) + ' kids=' + cur.children.length); cur = cur.parentElement; } }"
+            "for (const rc of document.querySelectorAll('.rf-check, [class*=\"rf-check\"]')) { out.push('rf-check ' + rct(rc) + ' kids=' + rc.children.length + ' html=' + rc.innerHTML.slice(0, 240)); }"
+            "try { const res = performance.getEntriesByType('resource').filter(e => e.name.indexOf('challenges.cloudflare.com') >= 0); out.push('cfRes=' + res.length + (res.length ? ' last=' + res[res.length - 1].name.slice(0, 110) : '')); } catch (e) { out.push('cfRes err'); }"
+            "return out.join('\\n');"
+            "})();"
+        )
+        print(f"🧬 widget 診斷:\n{diag}")
+    except Exception as e:
+        print(f"🧬 widget 診斷失败: {e}")
 
 
 # 私隱彈窗（OneTrust / Google CMP）仲咪遮住畫面？
